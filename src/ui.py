@@ -1,7 +1,7 @@
 import cv2
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QPlainTextEdit, QFileDialog,
@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 
 from src.ascii_renderer import ASCIIRenderer
 from src.video_processor import VideoProcessor
+from src.dot_renderer import DotMatrixRenderer
 
 
 class CyperVisionWindow(QMainWindow):
@@ -26,7 +27,9 @@ class CyperVisionWindow(QMainWindow):
         self.is_playing = False
         self.cinema_mode = False
 
-        self.renderer = ASCIIRenderer(width=80)
+        self.renderer = ASCIIRenderer(width=160)
+        self.dot_renderer = DotMatrixRenderer(width=160)
+        self.current_frame = None
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.next_frame)
@@ -52,7 +55,7 @@ class CyperVisionWindow(QMainWindow):
         self.display.setLineWrapMode(
             QPlainTextEdit.LineWrapMode.NoWrap
         )
-        self.display.setFont(QFont("DejaVu Sans Mono", 7))
+        self.display.setFont(QFont("DejaVu Sans Mono", 5))
 
         self.display.setStyleSheet("""
             QPlainTextEdit {
@@ -65,7 +68,18 @@ class CyperVisionWindow(QMainWindow):
 
         layout.addWidget(self.display, 1)
 
+        self.dot_display = QLabel()
+        self.dot_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dot_display.setStyleSheet("background-color: black;")
+        self.dot_display.hide()
+        layout.addWidget(self.dot_display, 1)
+
         controls = QHBoxLayout()
+
+        self.mode_box = QComboBox()
+        self.mode_box.addItems(["ASCII", "Dot Matrix"])
+        self.mode_box.currentTextChanged.connect(self.change_mode)
+        controls.addWidget(self.mode_box)
 
         self.open_button = QPushButton("Open Video")
         self.open_button.clicked.connect(self.open_video)
@@ -95,12 +109,43 @@ class CyperVisionWindow(QMainWindow):
         density_layout.addWidget(self.density_label)
 
         self.density_slider = QSlider(Qt.Orientation.Horizontal)
-        self.density_slider.setRange(40, 140)
-        self.density_slider.setValue(80)
+        self.density_slider.setRange(60, 240)
+        self.density_slider.setValue(160)
         self.density_slider.valueChanged.connect(self.change_density)
 
         density_layout.addWidget(self.density_slider)
         layout.addLayout(density_layout)
+
+        # Hybrid Dot Matrix customisation controls
+        self.dot_controls = QWidget()
+        dot_layout = QVBoxLayout(self.dot_controls)
+
+        self.spacing_label = QLabel("Dot Spacing: 4")
+        dot_layout.addWidget(self.spacing_label)
+        self.spacing_slider = QSlider(Qt.Orientation.Horizontal)
+        self.spacing_slider.setRange(2, 10)
+        self.spacing_slider.setValue(4)
+        self.spacing_slider.valueChanged.connect(self.change_dot_spacing)
+        dot_layout.addWidget(self.spacing_slider)
+
+        self.dot_size_label = QLabel("Dot Size: 2")
+        dot_layout.addWidget(self.dot_size_label)
+        self.dot_size_slider = QSlider(Qt.Orientation.Horizontal)
+        self.dot_size_slider.setRange(1, 5)
+        self.dot_size_slider.setValue(2)
+        self.dot_size_slider.valueChanged.connect(self.change_dot_size)
+        dot_layout.addWidget(self.dot_size_slider)
+
+        self.threshold_label = QLabel("Brightness Threshold: 5%")
+        dot_layout.addWidget(self.threshold_label)
+        self.threshold_slider = QSlider(Qt.Orientation.Horizontal)
+        self.threshold_slider.setRange(0, 50)
+        self.threshold_slider.setValue(5)
+        self.threshold_slider.valueChanged.connect(self.change_threshold)
+        dot_layout.addWidget(self.threshold_slider)
+
+        layout.addWidget(self.dot_controls)
+        self.dot_controls.hide()
 
         self.status = QLabel("Open a video to begin.")
         self.status.setStyleSheet("color: #AAAAAA;")
@@ -174,11 +219,65 @@ class CyperVisionWindow(QMainWindow):
 
         try:
             self.current_frame = frame.copy()
-            ascii_frame = self.renderer.render_frame(self.current_frame)
-            self.display.setPlainText(ascii_frame)
+            self.render_current_frame()
         except Exception as error:
             self.stop_video()
             self.status.setText(f"Rendering error: {error}")
+
+    def render_current_frame(self):
+        if self.current_frame is None:
+            return
+
+        if self.mode_box.currentText() == "ASCII":
+            self.dot_display.hide()
+            self.display.show()
+
+            ascii_frame = self.renderer.render_frame(self.current_frame)
+            self.display.setPlainText(ascii_frame)
+
+        else:
+            self.display.hide()
+            self.dot_display.show()
+
+            image = self.dot_renderer.render_frame(self.current_frame)
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+            height, width, channels = image.shape
+            qimage = QImage(
+                image.data,
+                width,
+                height,
+                channels * width,
+                QImage.Format.Format_RGB888
+            ).copy()
+
+            pixmap = QPixmap.fromImage(qimage)
+            self.dot_display.setPixmap(
+                pixmap.scaled(
+                    self.dot_display.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation
+                )
+            )
+
+    def change_mode(self, mode):
+        self.dot_controls.setVisible(mode == "Dot Matrix")
+        self.render_current_frame()
+
+    def change_dot_spacing(self, value):
+        self.dot_renderer.dot_spacing = value
+        self.spacing_label.setText(f"Dot Spacing: {value}")
+        self.render_current_frame()
+
+    def change_dot_size(self, value):
+        self.dot_renderer.dot_size = value
+        self.dot_size_label.setText(f"Dot Size: {value}")
+        self.render_current_frame()
+
+    def change_threshold(self, value):
+        self.dot_renderer.brightness_threshold = value
+        self.threshold_label.setText(f"Brightness Threshold: {value}%")
+        self.render_current_frame()
 
     def toggle_play(self):
         if self.frame_iterator is None:
@@ -216,6 +315,12 @@ class CyperVisionWindow(QMainWindow):
 
         selected = colors.get(color, "#FFFFFF")
 
+        rgb = tuple(
+            int(selected[i:i + 2], 16)
+            for i in (1, 3, 5)
+        )
+        self.dot_renderer.color = (rgb[2], rgb[1], rgb[0])
+
         self.display.setStyleSheet(f"""
             QPlainTextEdit {{
                 background-color: #000000;
@@ -227,10 +332,8 @@ class CyperVisionWindow(QMainWindow):
 
     def change_density(self, value):
         self.renderer.width = value
-
-        if self.current_frame is not None:
-            ascii_frame = self.renderer.render_frame(self.current_frame)
-            self.display.setPlainText(ascii_frame)
+        self.dot_renderer.width = value
+        self.render_current_frame()
 
     def stop_video(self):
         self.timer.stop()
@@ -248,6 +351,8 @@ class CyperVisionWindow(QMainWindow):
 
         widgets = [
             self.title_label,
+            self.mode_box,
+            self.dot_controls,
             self.open_button,
             self.play_button,
             self.restart_button,
