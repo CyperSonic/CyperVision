@@ -5,7 +5,7 @@ import numpy as np
 class ASCIIRenderer:
     """Convert image frames into ASCII character representations."""
 
-    DEFAULT_RAMP = " .:-=+*#%@"
+    DEFAULT_RAMP = " .'`^,:;Il!i~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"
 
     def __init__(self, width: int = 100, charset: str = DEFAULT_RAMP):
         if width <= 0:
