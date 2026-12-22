@@ -1,4 +1,6 @@
 import cv2
+import numpy as np
+import random
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QImage, QPixmap
@@ -26,6 +28,13 @@ class CyperVisionWindow(QMainWindow):
         self.current_frame = None
         self.is_playing = False
         self.cinema_mode = False
+        self.is_materialising = False
+        self.materialise_step = 0
+        self.materialise_steps = 36
+        self.materialise_orders = {}
+
+        self.materialise_timer = QTimer(self)
+        self.materialise_timer.timeout.connect(self.advance_materialisation)
 
         self.renderer = ASCIIRenderer(width=160)
         self.dot_renderer = DotMatrixRenderer(width=160)
@@ -82,6 +91,9 @@ class CyperVisionWindow(QMainWindow):
         controls.addWidget(self.mode_box)
 
         self.open_button = QPushButton("Open Video")
+        self.open_button.clicked.connect(
+            lambda: print("DEBUG: Open Video button clicked", flush=True)
+        )
         self.open_button.clicked.connect(self.open_video)
         controls.addWidget(self.open_button)
 
@@ -156,14 +168,23 @@ class CyperVisionWindow(QMainWindow):
                 background-color: #111111;
                 color: white;
             }
+
             QPushButton, QComboBox {
                 background-color: #292929;
                 color: white;
                 padding: 8px;
                 border: 1px solid #444444;
+                border-radius: 0px;
             }
+
             QPushButton:hover {
-                background-color: #404040;
+                background-color: #353535;
+                border: 1px solid #444444;
+            }
+
+            QPushButton:pressed {
+                background-color: #222222;
+                border: 1px solid #444444;
             }
         """)
 
@@ -185,6 +206,12 @@ class CyperVisionWindow(QMainWindow):
             self.video.open()
             self.frame_iterator = self.video.frames()
 
+            first_frame = next(self.frame_iterator, None)
+            if first_frame is None:
+                raise RuntimeError("The selected video contains no frames.")
+
+            self.current_frame = first_frame.copy()
+
             fps = self.video.fps
             interval = max(1, round(1000 / fps)) if fps > 0 else 33
             self.timer.setInterval(interval)
@@ -197,8 +224,7 @@ class CyperVisionWindow(QMainWindow):
             self.play_button.setEnabled(True)
             self.restart_button.setEnabled(True)
 
-            self.next_frame()
-            self.play_button.setText("Play")
+            self.start_materialisation()
 
         except Exception as error:
             self.status.setText(f"Error: {error}")
@@ -228,37 +254,190 @@ class CyperVisionWindow(QMainWindow):
         if self.current_frame is None:
             return
 
+        if self.is_materialising:
+            self.render_particle_frame()
+            return
+
         if self.mode_box.currentText() == "ASCII":
             self.dot_display.hide()
             self.display.show()
-
             ascii_frame = self.renderer.render_frame(self.current_frame)
             self.display.setPlainText(ascii_frame)
+        else:
+            self.display.hide()
+            self.dot_display.show()
+            image = self.dot_renderer.render_frame(self.current_frame)
+            self.show_image(image)
 
+    def show_image(self, image):
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        height, width, channels = image.shape
+
+        qimage = QImage(
+            image.data, width, height, channels * width,
+            QImage.Format.Format_RGB888
+        ).copy()
+
+        pixmap = QPixmap.fromImage(qimage)
+        self.dot_display.setPixmap(
+            pixmap.scaled(
+                self.dot_display.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation
+            )
+        )
+
+    def make_ascii_image(self):
+        text = self.renderer.render_frame(self.current_frame)
+        lines = text.splitlines()
+
+        font = cv2.FONT_HERSHEY_PLAIN
+        scale = 0.65
+        thickness = 1
+        char_width = 8
+        char_height = 10
+
+        width = max(1, max((len(line) for line in lines), default=1) * char_width)
+        height = max(1, len(lines) * char_height)
+
+        image = np.zeros((height, width, 3), dtype=np.uint8)
+
+        selected = self.display.textColor().name()
+        rgb = tuple(int(selected[i:i + 2], 16) for i in (1, 3, 5))
+        color = (rgb[2], rgb[1], rgb[0])
+
+        for row, line in enumerate(lines):
+            cv2.putText(
+                image, line, (0, (row + 1) * char_height - 2),
+                font, scale, color, thickness, cv2.LINE_AA
+            )
+
+        return image
+
+    def start_materialisation(self):
+        self.timer.stop()
+        self.materialise_timer.stop()
+
+        self.is_materialising = True
+        self.materialise_step = 0
+        self.materialise_steps = 60
+        self.materialise_hold = 0
+
+        if self.mode_box.currentText() == "ASCII":
+            target = self.make_ascii_image()
+        else:
+            target = self.dot_renderer.render_frame(
+                self.current_frame
+            ).copy()
+
+        self.particle_target = target
+        height, width = target.shape[:2]
+        tile = 12
+        self.particle_tiles = []
+        rng = random.Random(42)
+
+        vectors = [
+            (-1, 0), (1, 0), (0, -1), (0, 1),
+            (-0.707, -0.707), (0.707, -0.707),
+            (-0.707, 0.707), (0.707, 0.707)
+        ]
+
+        distance = max(width, height) * 0.85
+
+        for y in range(0, height, tile):
+            for x in range(0, width, tile):
+                patch = target[
+                    y:min(y + tile, height),
+                    x:min(x + tile, width)
+                ].copy()
+
+                if not np.any(patch):
+                    continue
+
+                dx, dy = vectors[rng.randrange(len(vectors))]
+                self.particle_tiles.append((
+                    x, y, patch,
+                    int(x + dx * distance),
+                    int(y + dy * distance)
+                ))
+
+        self.is_playing = False
+        self.play_button.setEnabled(False)
+        self.play_button.setText("Materialising...")
+        self.status.setText("Particles converging...")
+
+        if self.mode_box.currentText() == "ASCII":
+            self.dot_display.hide()
+            self.display.show()
         else:
             self.display.hide()
             self.dot_display.show()
 
-            image = self.dot_renderer.render_frame(self.current_frame)
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        self.render_particle_frame()
+        self.materialise_timer.start(25)
 
-            height, width, channels = image.shape
-            qimage = QImage(
-                image.data,
-                width,
-                height,
-                channels * width,
-                QImage.Format.Format_RGB888
-            ).copy()
+    def render_particle_frame(self):
+        if self.particle_target is None:
+            return
 
-            pixmap = QPixmap.fromImage(qimage)
-            self.dot_display.setPixmap(
-                pixmap.scaled(
-                    self.dot_display.size(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
-                )
-            )
+        target = self.particle_target
+        height, width = target.shape[:2]
+        canvas = np.zeros_like(target)
+
+        progress = min(1.0, self.materialise_step / self.materialise_steps)
+        eased = 1 - (1 - progress) ** 3
+
+        for x, y, patch, start_x, start_y in self.particle_tiles:
+            current_x = round(start_x + (x - start_x) * eased)
+            current_y = round(start_y + (y - start_y) * eased)
+
+            patch_height, patch_width = patch.shape[:2]
+
+            src_x1 = max(0, -current_x)
+            src_y1 = max(0, -current_y)
+            src_x2 = min(patch_width, width - current_x)
+            src_y2 = min(patch_height, height - current_y)
+
+            if src_x1 >= src_x2 or src_y1 >= src_y2:
+                continue
+
+            dst_x1 = current_x + src_x1
+            dst_y1 = current_y + src_y1
+            dst_x2 = current_x + src_x2
+            dst_y2 = current_y + src_y2
+
+            canvas[dst_y1:dst_y2, dst_x1:dst_x2] = patch[
+                src_y1:src_y2, src_x1:src_x2
+            ]
+
+        self.display.hide()
+        self.dot_display.show()
+        self.show_image(canvas)
+
+    def advance_materialisation(self):
+        if self.materialise_step < self.materialise_steps:
+            self.materialise_step += 1
+            self.render_particle_frame()
+            return
+
+        # Hold the completed frame for approximately one second.
+        if self.materialise_hold < 12:
+            self.materialise_hold += 1
+            return
+
+        self.materialise_timer.stop()
+        self.is_materialising = False
+        self.particle_tiles = []
+        self.particle_target = None
+
+        self.render_current_frame()
+
+        self.is_playing = True
+        self.play_button.setEnabled(True)
+        self.play_button.setText("Pause")
+        self.status.setText("Playback started.")
+
+        self.timer.start()
 
     def change_mode(self, mode):
         self.dot_controls.setVisible(mode == "Dot Matrix")
@@ -280,6 +459,9 @@ class CyperVisionWindow(QMainWindow):
         self.render_current_frame()
 
     def toggle_play(self):
+        if self.is_materialising:
+            return
+
         if self.frame_iterator is None:
             return
 
@@ -297,12 +479,17 @@ class CyperVisionWindow(QMainWindow):
             return
 
         self.timer.stop()
+        self.materialise_timer.stop()
         self.video.rewind()
         self.frame_iterator = self.video.frames()
 
-        self.is_playing = False
-        self.play_button.setText("Play")
-        self.next_frame()
+        first_frame = next(self.frame_iterator, None)
+        if first_frame is None:
+            self.status.setText("Unable to read the first frame.")
+            return
+
+        self.current_frame = first_frame.copy()
+        self.start_materialisation()
 
     def change_color(self, color):
         colors = {
@@ -337,7 +524,11 @@ class CyperVisionWindow(QMainWindow):
 
     def stop_video(self):
         self.timer.stop()
+        self.materialise_timer.stop()
+        self.is_materialising = False
         self.is_playing = False
+        self.play_button.setEnabled(False)
+        self.play_button.setText("Play")
 
         if self.video is not None:
             self.video.close()
