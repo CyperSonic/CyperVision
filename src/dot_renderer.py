@@ -69,8 +69,26 @@ class DotMatrixRenderer:
             axis=1,
         )
 
+        # Gently compress highlight contrast without changing dot sizes.
+        # Preserve facial midtones while gently compressing bright highlights.
+        highlight_start = 0.65
+        highlight_strength = 0.65
+
+        intensity = normalized.copy()
+        highlights = normalized > highlight_start
+
+        excess = (
+            (normalized[highlights] - highlight_start)
+            / (1.0 - highlight_start)
+        )
+
+        intensity[highlights] = highlight_start + (
+            (1.0 - highlight_start)
+            * (1.0 - np.exp(-highlight_strength * excess))
+        )
+
         intensity_map = np.repeat(
-            np.repeat(normalized, spacing, axis=0),
+            np.repeat(intensity, spacing, axis=0),
             spacing,
             axis=1,
         )

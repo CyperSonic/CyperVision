@@ -3,7 +3,7 @@ import numpy as np
 import random
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QImage, QPixmap
+from PySide6.QtGui import QFont, QImage, QPixmap, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QPlainTextEdit, QFileDialog,
@@ -27,6 +27,8 @@ class CyperVisionWindow(QMainWindow):
         self.frame_iterator = None
         self.current_frame = None
         self.is_playing = False
+        self.needs_materialisation = True
+        self.current_frame_index = 0
         self.cinema_mode = False
         self.is_materialising = False
         self.materialise_step = 0
@@ -37,13 +39,30 @@ class CyperVisionWindow(QMainWindow):
         self.materialise_timer.timeout.connect(self.advance_materialisation)
 
         self.renderer = ASCIIRenderer(width=160)
-        self.dot_renderer = DotMatrixRenderer(width=160)
+        self.dot_renderer = DotMatrixRenderer(width=240)
         self.current_frame = None
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.next_frame)
 
         self.setup_ui()
+
+        self.shortcuts = []
+        bindings = [
+            ("Space", self.toggle_play),
+            ("K", self.restart_video),
+            ("L", self.stop_and_rewind),
+            ("Left", lambda: self.seek_video(-5)),
+            ("Right", lambda: self.seek_video(5)),
+            ("F11", self.toggle_cinema_mode),
+            ("Escape", self.exit_cinema_mode),
+        ]
+
+        for key, callback in bindings:
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            shortcut.activated.connect(callback)
+            self.shortcuts.append(shortcut)
 
     def setup_ui(self):
         central = QWidget()
@@ -140,11 +159,11 @@ class CyperVisionWindow(QMainWindow):
         self.spacing_slider.valueChanged.connect(self.change_dot_spacing)
         dot_layout.addWidget(self.spacing_slider)
 
-        self.dot_size_label = QLabel("Dot Size: 2")
+        self.dot_size_label = QLabel("Dot Size: 1")
         dot_layout.addWidget(self.dot_size_label)
         self.dot_size_slider = QSlider(Qt.Orientation.Horizontal)
         self.dot_size_slider.setRange(1, 5)
-        self.dot_size_slider.setValue(2)
+        self.dot_size_slider.setValue(1)
         self.dot_size_slider.valueChanged.connect(self.change_dot_size)
         dot_layout.addWidget(self.dot_size_slider)
 
@@ -211,6 +230,9 @@ class CyperVisionWindow(QMainWindow):
                 raise RuntimeError("The selected video contains no frames.")
 
             self.current_frame = first_frame.copy()
+            self.current_frame_index = 0
+            self.needs_materialisation = True
+            self.is_playing = False
 
             fps = self.video.fps
             interval = max(1, round(1000 / fps)) if fps > 0 else 33
@@ -224,7 +246,9 @@ class CyperVisionWindow(QMainWindow):
             self.play_button.setEnabled(True)
             self.restart_button.setEnabled(True)
 
-            self.start_materialisation()
+            self.display.clear()
+            self.dot_display.clear()
+            self.status.setText("Video loaded. Press Space to start.")
 
         except Exception as error:
             self.status.setText(f"Error: {error}")
@@ -245,6 +269,7 @@ class CyperVisionWindow(QMainWindow):
 
         try:
             self.current_frame = frame.copy()
+            self.current_frame_index += 1
             self.render_current_frame()
         except Exception as error:
             self.stop_video()
@@ -302,7 +327,7 @@ class CyperVisionWindow(QMainWindow):
 
         image = np.zeros((height, width, 3), dtype=np.uint8)
 
-        selected = self.display.textColor().name()
+        selected = self.display.palette().text().color().name()
         rgb = tuple(int(selected[i:i + 2], 16) for i in (1, 3, 5))
         color = (rgb[2], rgb[1], rgb[0])
 
@@ -320,7 +345,7 @@ class CyperVisionWindow(QMainWindow):
 
         self.is_materialising = True
         self.materialise_step = 0
-        self.materialise_steps = 60
+        self.materialise_steps = 100
         self.materialise_hold = 0
 
         if self.mode_box.currentText() == "ASCII":
@@ -421,7 +446,7 @@ class CyperVisionWindow(QMainWindow):
             return
 
         # Hold the completed frame for approximately one second.
-        if self.materialise_hold < 12:
+        if self.materialise_hold < 1:
             self.materialise_hold += 1
             return
 
@@ -432,12 +457,13 @@ class CyperVisionWindow(QMainWindow):
 
         self.render_current_frame()
 
+        self.needs_materialisation = False
         self.is_playing = True
         self.play_button.setEnabled(True)
         self.play_button.setText("Pause")
         self.status.setText("Playback started.")
-
         self.timer.start()
+
 
     def change_mode(self, mode):
         self.dot_controls.setVisible(mode == "Dot Matrix")
@@ -459,20 +485,21 @@ class CyperVisionWindow(QMainWindow):
         self.render_current_frame()
 
     def toggle_play(self):
-        if self.is_materialising:
-            return
-
-        if self.frame_iterator is None:
+        if self.is_materialising or self.frame_iterator is None:
             return
 
         if self.is_playing:
             self.timer.stop()
             self.is_playing = False
             self.play_button.setText("Play")
+            self.status.setText("Paused.")
+        elif self.needs_materialisation:
+            self.restart_video()
         else:
             self.timer.start()
             self.is_playing = True
             self.play_button.setText("Pause")
+            self.status.setText("Playback resumed.")
 
     def restart_video(self):
         if self.video is None:
@@ -480,6 +507,9 @@ class CyperVisionWindow(QMainWindow):
 
         self.timer.stop()
         self.materialise_timer.stop()
+        self.is_playing = False
+        self.needs_materialisation = True
+        self.current_frame_index = 0
         self.video.rewind()
         self.frame_iterator = self.video.frames()
 
@@ -519,7 +549,6 @@ class CyperVisionWindow(QMainWindow):
 
     def change_density(self, value):
         self.renderer.width = value
-        self.dot_renderer.width = value
         self.render_current_frame()
 
     def stop_video(self):
@@ -536,6 +565,10 @@ class CyperVisionWindow(QMainWindow):
 
         self.frame_iterator = None
         self.current_frame = None
+
+    def exit_cinema_mode(self):
+        if self.cinema_mode:
+            self.toggle_cinema_mode()
 
     def toggle_cinema_mode(self):
         self.cinema_mode = not self.cinema_mode
@@ -561,7 +594,91 @@ class CyperVisionWindow(QMainWindow):
         else:
             self.showNormal()
 
+    def seek_video(self, seconds):
+        if self.video is None or self.is_materialising:
+            return
+
+        fps = self.video.fps
+        if fps <= 0:
+            return
+
+        target = self.current_frame_index + round(seconds * fps)
+        target = max(0, min(self.video.frame_count - 1, target))
+        was_playing = self.is_playing
+
+        self.timer.stop()
+        self.video.capture.set(cv2.CAP_PROP_POS_FRAMES, target)
+        self.frame_iterator = self.video.frames()
+        frame = next(self.frame_iterator, None)
+
+        if frame is None:
+            return
+
+        self.current_frame_index = target
+        self.current_frame = frame.copy()
+        self.needs_materialisation = False
+        self.render_current_frame()
+
+        self.is_playing = was_playing
+        if was_playing:
+            self.timer.start()
+            self.play_button.setText("Pause")
+            self.status.setText("Playing.")
+        else:
+            self.play_button.setText("Play")
+            self.status.setText("Paused.")
+
+    def stop_and_rewind(self):
+        if self.video is None:
+            return
+
+        self.timer.stop()
+        self.materialise_timer.stop()
+        self.is_materialising = False
+        self.is_playing = False
+        self.needs_materialisation = True
+        self.current_frame_index = 0
+
+        self.video.rewind()
+        self.frame_iterator = self.video.frames()
+        first_frame = next(self.frame_iterator, None)
+
+        if first_frame is not None:
+            self.current_frame = first_frame.copy()
+
+        self.particle_tiles = []
+        self.particle_target = None
+        self.materialise_step = 0
+        self.materialise_hold = 0
+
+        self.current_frame = None
+        self.display.clear()
+        self.dot_display.clear()
+        self.play_button.setEnabled(True)
+        self.play_button.setText("Play")
+        self.status.setText("Stopped. Press Space to start.")
+
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space:
+            self.toggle_play()
+            return
+
+        if event.key() == Qt.Key.Key_Left:
+            self.seek_video(-5)
+            return
+
+        if event.key() == Qt.Key.Key_Right:
+            self.seek_video(5)
+            return
+
+        if event.key() == Qt.Key.Key_K:
+            self.restart_video()
+            return
+
+        if event.key() == Qt.Key.Key_L:
+            self.stop_and_rewind()
+            return
+
         if event.key() == Qt.Key.Key_F11:
             self.toggle_cinema_mode()
             return
